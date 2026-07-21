@@ -2,9 +2,8 @@
 Shared palm preprocessing for batch extraction and real-time inference.
 
 Pipeline per frame:
-  native frame -> resize (min side 512, keep aspect ratio)  [step1]
+  native frame -> resize (min side 256, keep aspect ratio)  [step1]
   -> MediaPipe
-  -> canny edge (CLAHE + blur, tuned for palm creases)
   -> palm polygon crop
 """
 
@@ -22,7 +21,7 @@ from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python.vision import HandLandmarker, HandLandmarkerOptions, RunningMode
 
 CROP_NAMES = ("palm",)
-FRAME_MIN_SIDE = 512
+FRAME_MIN_SIDE = 256
 
 MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/"
@@ -38,7 +37,7 @@ class PreprocessConfig:
 
 @dataclass
 class HandCrops:
-    """Palm crop (BGR) after native->min512, MediaPipe, canny, then polygon crop."""
+    """Palm crop (BGR) after native->min256, MediaPipe, then polygon crop."""
 
     palm: np.ndarray | None = None
 
@@ -109,55 +108,6 @@ def crop_palm_polygon(image_bgr: np.ndarray, polygon: np.ndarray) -> np.ndarray 
     return bgr[y1:y2, x1:x2].copy()
 
 
-def filter_small_edges(edges_gray: np.ndarray, min_area: int = 15) -> np.ndarray:
-    """Drop short edge fragments; keep longer palm crease segments."""
-    num, labels, stats, _ = cv2.connectedComponentsWithStats(edges_gray, 8)
-    clean = np.zeros_like(edges_gray)
-    for i in range(1, num):
-        if stats[i, cv2.CC_STAT_AREA] >= min_area:
-            clean[labels == i] = 255
-    return clean
-
-
-def apply_canny(
-    image_bgr: np.ndarray,
-    *,
-    return_intermediates: bool = False,
-) -> np.ndarray | tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Canny edges tuned for major palm creases.
-
-    CLAHE lifts local crease contrast; a mild blur suppresses pore-scale
-    texture. Higher Canny thresholds keep only the deeper palm lines.
-    Returns BGR (and optional CLAHE / blur / canny intermediates).
-    """
-    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
-    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
-    enhanced = clahe.apply(gray)
-    blurred = cv2.GaussianBlur(enhanced, (5, 5), 0)
-    edges = cv2.Canny(blurred, 60, 150)
-    canny_bgr = cv2.cvtColor(edges, cv2.COLOR_GRAY2BGR)
-    if not return_intermediates:
-        return canny_bgr
-    clahe_bgr = cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR)
-    blur_bgr = cv2.cvtColor(blurred, cv2.COLOR_GRAY2BGR)
-    return clahe_bgr, blur_bgr, canny_bgr
-
-
-def finalize_palm_edges(crop_bgr: np.ndarray) -> np.ndarray:
-    """Remove tiny edge specks from the palm crop."""
-    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
-    filtered = filter_small_edges(gray)
-    return cv2.cvtColor(filtered, cv2.COLOR_GRAY2BGR)
-
-
-def apply_filters(image_bgr: np.ndarray, config: PreprocessConfig) -> np.ndarray:
-    """Canny edge only."""
-    result = apply_canny(image_bgr)
-    assert isinstance(result, np.ndarray)
-    return result
-
-
 def draw_landmarks_and_palm(
     image_bgr: np.ndarray,
     pts: np.ndarray,
@@ -179,43 +129,24 @@ def extract_palm_crop_with_steps(
     config: PreprocessConfig,
 ) -> tuple[np.ndarray | None, dict[str, np.ndarray]]:
     """
-    Save one image per pipeline stage for --steps debugging.
-
-    step1_resized              min-side 512
-    step2_landmarks            MediaPipe hand + palm polygon
-    step3_clahe                CLAHE contrast boost
-    step4_blur                 Gaussian blur (5x5)
-    step5_canny                Canny(60, 150) on full frame
-    step6_palm_crop            palm polygon crop (before fragment filter)
-    step7_palm_crop_filtered   final crop (small edge fragments removed)
+    Steps after resize->MediaPipe: landmarks, palm crop.
     """
     steps: dict[str, np.ndarray] = {
         "step1_resized": resized.copy(),
         "step2_landmarks": draw_landmarks_and_palm(resized, all_pts),
     }
 
-    clahe_bgr, blur_bgr, canny_bgr = apply_canny(
-        resized, return_intermediates=True,
-    )
-    steps["step3_clahe"] = clahe_bgr
-    steps["step4_blur"] = blur_bgr
-    steps["step5_canny"] = canny_bgr
-
     polygon = get_palm_polygon(all_pts)
-    crop = crop_palm_polygon(canny_bgr, polygon)
+    crop = crop_palm_polygon(resized, polygon)
     if crop is None:
         return None, steps
 
-    steps["step6_palm_crop"] = crop.copy()
-    filtered = finalize_palm_edges(crop)
-    steps["step7_palm_crop_filtered"] = filtered.copy()
-    return filtered, steps
+    steps["step3_palm_crop"] = crop.copy()
+    return crop, steps
 
 
 def save_pipeline_steps(steps_dir: Path, steps: dict[str, np.ndarray]) -> None:
     steps_dir.mkdir(parents=True, exist_ok=True)
-    for old in steps_dir.glob("*.png"):
-        old.unlink()
     for name, image in steps.items():
         cv2.imwrite(str(steps_dir / f"{name}.png"), image)
 
@@ -225,15 +156,9 @@ def extract_palm_crop(
     all_pts: np.ndarray,
     config: PreprocessConfig,
 ) -> np.ndarray | None:
-    """Canny on resized frame, then palm polygon crop."""
-    result = apply_canny(resized)
-    assert isinstance(result, np.ndarray)
-    filtered = result
+    """Palm polygon crop on resized frame."""
     polygon = get_palm_polygon(all_pts)
-    crop = crop_palm_polygon(filtered, polygon)
-    if crop is None:
-        return None
-    return finalize_palm_edges(crop)
+    return crop_palm_polygon(resized, polygon)
 
 
 def preprocess_hand_crops(
@@ -241,7 +166,7 @@ def preprocess_hand_crops(
     hand_landmarks,
     config: PreprocessConfig | None = None,
 ) -> HandCrops:
-    """Landmarks on resized frame -> canny -> palm crop."""
+    """Landmarks on resized frame -> palm crop."""
     cfg = config or PreprocessConfig()
     height, width = resized.shape[:2]
     pts = landmarks_to_pixels(hand_landmarks, width, height)
@@ -320,7 +245,7 @@ class HandPreprocessor:
         fps: float = 30.0,
         return_steps: bool = False,
     ) -> HandCrops | tuple[HandCrops | None, dict[str, np.ndarray]] | None:
-        """Native -> min-side 512 (keep aspect), MediaPipe, canny, then palm crop."""
+        """Native -> min-side 256 (keep aspect), MediaPipe, then palm crop."""
         resized = resize_frame(frame_bgr, self.config.frame_min_side)
         landmarks_list = self._detect(resized, fps=fps)
         if not landmarks_list:

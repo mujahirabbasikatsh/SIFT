@@ -1,7 +1,7 @@
 """
 SIFT-match palm crops against stored reference images.
 
-Uses hand_preprocessing (native->min-side 512 keep aspect, MediaPipe, canny, then palm crop).
+Uses hand_preprocessing (native->min-side 256 keep aspect, MediaPipe, then palm crop).
 Videos are read from test_videos/ by default. Displays scores in real time.
 """
 

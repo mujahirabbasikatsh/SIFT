@@ -1,7 +1,7 @@
 """
 Batch-extract per-frame palm crops from hand videos.
 
-Uses hand_preprocessing (palm only: native->min-side 512 keep aspect, MediaPipe, canny, then palm crop).
+Uses hand_preprocessing (palm only: native->min-side 256 keep aspect, MediaPipe, then palm crop).
 """
 
 from __future__ import annotations
@@ -126,11 +126,8 @@ def main() -> None:
         "--steps",
         action="store_true",
         help=(
-            "Save frame 1 with intermediate pipeline images under "
-            "<output>/<video>/frame_1/steps/: "
-            "step1_resized (min-side 512), step2_landmarks, "
-            "step3_clahe, step4_blur, step5_canny (60/150), "
-            "step6_palm_crop, step7_palm_crop_filtered. "
+            "Save only frame 1 with intermediate pipeline images under "
+            "<output>/<video>/frame_1/steps/. "
             "Without this flag, saves frames 40 41 42 (palm crops only)."
         ),
     )
